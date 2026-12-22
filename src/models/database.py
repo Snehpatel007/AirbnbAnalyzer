@@ -286,44 +286,95 @@ engine = create_engine(
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 
-def init_db():
+def init_db(sync_min_nights: bool = False):
+    import logging
+
+    logger = logging.getLogger("airbnbanalyzer")
     Base.metadata.create_all(bind=engine)
     try:
         with engine.begin() as conn:
+            col_added = False
             if not str(engine.url).startswith("sqlite"):
-                conn.execute(text("ALTER TABLE listings ADD COLUMN IF NOT EXISTS min_nights INTEGER DEFAULT 1;"))
-                conn.execute(text("""
-                    UPDATE listings
-                    SET min_nights = sub.max_ms
-                    FROM (
-                        SELECT listing_id, MAX(minimum_stay) AS max_ms
-                        FROM calendar_observations
-                        WHERE minimum_stay > 1
-                        GROUP BY listing_id
-                    ) AS sub
-                    WHERE listings.listing_id = sub.listing_id;
-                """))
+                res = conn.execute(text("""
+                    SELECT column_name FROM information_schema.columns
+                    WHERE table_name = 'listings' AND column_name = 'min_nights';
+                """)).fetchall()
+                if not res:
+                    conn.execute(text("ALTER TABLE listings ADD COLUMN IF NOT EXISTS min_nights INTEGER DEFAULT 1;"))
+                    col_added = True
+                if sync_min_nights or col_added:
+                    conn.execute(text("""
+                        UPDATE listings
+                        SET min_nights = sub.max_ms
+                        FROM (
+                            SELECT listing_id, MAX(minimum_stay) AS max_ms
+                            FROM calendar_observations
+                            WHERE minimum_stay > 1
+                            GROUP BY listing_id
+                        ) AS sub
+                        WHERE listings.listing_id = sub.listing_id;
+                    """))
             else:
                 cols = [r[1] for r in conn.execute(text("PRAGMA table_info(listings);")).fetchall()]
                 if "min_nights" not in cols:
                     conn.execute(text("ALTER TABLE listings ADD COLUMN min_nights INTEGER DEFAULT 1;"))
-                conn.execute(text("""
-                    UPDATE listings
-                    SET min_nights = (
-                        SELECT MAX(minimum_stay)
-                        FROM calendar_observations
-                        WHERE calendar_observations.listing_id = listings.listing_id
-                        AND calendar_observations.minimum_stay > 1
-                    )
-                    WHERE EXISTS (
-                        SELECT 1 FROM calendar_observations
-                        WHERE calendar_observations.listing_id = listings.listing_id
-                        AND calendar_observations.minimum_stay > 1
-                    );
-                """))
+                    col_added = True
+                if sync_min_nights or col_added:
+                    conn.execute(text("""
+                        UPDATE listings
+                        SET min_nights = (
+                            SELECT MAX(minimum_stay)
+                            FROM calendar_observations
+                            WHERE calendar_observations.listing_id = listings.listing_id
+                            AND calendar_observations.minimum_stay > 1
+                        )
+                        WHERE EXISTS (
+                            SELECT 1 FROM calendar_observations
+                            WHERE calendar_observations.listing_id = listings.listing_id
+                            AND calendar_observations.minimum_stay > 1
+                        );
+                    """))
     except Exception as e:
-        import logging
-        logging.getLogger("airbnbanalyzer").warning(f"Could not auto-migrate min_nights column or sync: {e}")
+        logger.warning(f"Could not auto-migrate min_nights column or sync: {e}")
+
+
+def cleanup_stale_running_runs(max_age_minutes: int = 15) -> int:
+    """
+    Marks orphaned CollectionRun rows stuck in RUNNING status (e.g. after a server
+    restart, OOM kill, or Render spin-down) as FAILED so audit logs stay accurate.
+    """
+    import json
+    import logging
+    from datetime import timedelta
+
+    logger = logging.getLogger("airbnbanalyzer")
+    cutoff = datetime.utcnow() - timedelta(minutes=max_age_minutes)
+    db = SessionLocal()
+    try:
+        stale_runs = (
+            db.query(CollectionRun)
+            .filter(
+                CollectionRun.status == "RUNNING",
+                CollectionRun.started_at < cutoff,
+            )
+            .all()
+        )
+        for r in stale_runs:
+            r.status = "FAILED"
+            r.completed_at = datetime.utcnow()
+            r.errors = json.dumps([
+                f"Aborted: run exceeded {max_age_minutes} minutes without completing (likely server restart, spin-down, or memory limit)."
+            ])
+        if stale_runs:
+            db.commit()
+            logger.warning(f"Marked {len(stale_runs)} stale RUNNING collection run(s) as FAILED.")
+        return len(stale_runs)
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Could not clean up stale RUNNING runs: {e}")
+        return 0
+    finally:
+        db.close()
 
 
 

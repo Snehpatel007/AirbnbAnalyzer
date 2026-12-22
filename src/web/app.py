@@ -17,7 +17,8 @@ from src.models.database import (
     CalendarObservation,
     DailyMarketMetric,
     CollectionRun,
-    init_db
+    init_db,
+    cleanup_stale_running_runs,
 )
 from src.models.schema import NaturalLanguageQueryRequest, NaturalLanguageQueryResponse
 from src.pipeline.collector import MarketCollector, normalize_slot
@@ -85,6 +86,7 @@ templates = Jinja2Templates(directory=str(templates_dir))
 @app.on_event("startup")
 def startup_event():
     init_db()
+    cleanup_stale_running_runs(max_age_minutes=15)
     if settings.scheduler_enabled and not market_scheduler.scheduler.running:
         market_scheduler.start()
 
@@ -110,7 +112,7 @@ def index_view(request: Request):
     )
 
 
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "ok", "app": settings.app_name, "time": datetime.utcnow().isoformat()}
 

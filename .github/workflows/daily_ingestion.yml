@@ -48,29 +48,40 @@ jobs:
 
       - name: Trigger Hosted Application Ingestion
         run: |
-          TARGET_URL="${{ secrets.APP_HOST_URL }}"
-          if [ -z "$TARGET_URL" ]; then
+          if [ -n "${{ secrets.APP_HOST_URL }}" ]; then
+            TARGET_URL="${{ secrets.APP_HOST_URL }}"
+            echo "Using APP_HOST_URL from repository secrets."
+          else
             TARGET_URL="https://airbnbanalyzer.onrender.com"
+            echo "Using default Render URL."
           fi
+          # Strip any trailing slash to avoid //api/health (HTTP 404)
+          TARGET_URL="${TARGET_URL%/}"
           SLOT="${{ steps.slot_info.outputs.slot }}"
-          echo "Sending automated ingestion trigger to $TARGET_URL for slot [$SLOT]..."
+          echo "Sending automated ingestion trigger for slot [$SLOT]..."
           
           # Intelligent Polling Loop: wait until Render wakes up (HTTP 200)
           echo "Checking service status and waking up cold-start if sleeping..."
           WOKE_UP=false
+          LAST_CODE="000"
           for i in {1..30}; do
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 10 --max-time 15 "$TARGET_URL/api/health" || true)
+            CODE=$(curl -s -o /tmp/health.out -w "%{http_code}" --connect-timeout 10 --max-time 20 "$TARGET_URL/api/health" || echo "000")
+            LAST_CODE="$CODE"
             if [ "$CODE" = "200" ]; then
               echo "✅ Service is awake and responding (HTTP 200) after attempt $i."
               WOKE_UP=true
               break
             fi
-            echo "Waiting for service cold-start... attempt $i (received HTTP $CODE), retrying in 10s..."
+            echo "Attempt $i received HTTP $CODE (body: $(head -c 160 /tmp/health.out 2>/dev/null | tr '\n' ' '))."
+            if [ "$CODE" = "404" ]; then
+              echo "❌ Received HTTP 404 on /api/health — check APP_HOST_URL secret."
+              exit 1
+            fi
             sleep 10
           done
 
           if [ "$WOKE_UP" != "true" ]; then
-            echo "❌ Service did not respond with 200 within 5 minutes."
+            echo "❌ Service did not respond with 200 within polling window (last HTTP $LAST_CODE)."
             exit 1
           fi
 

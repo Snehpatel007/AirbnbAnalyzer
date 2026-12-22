@@ -47,9 +47,10 @@ def main():
 
     args = parser.parse_args()
 
-    init_db()
-
     command = args.command or "run-server"
+
+    if command != "run-server":
+        init_db()
 
     if command == "run-server":
         if getattr(args, "no_scheduler", False):

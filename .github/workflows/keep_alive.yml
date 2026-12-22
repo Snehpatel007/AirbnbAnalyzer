@@ -2,7 +2,8 @@ name: Keep-Alive Heartbeat
 
 on:
   schedule:
-    # Ping every 10 minutes to reset Render's 15-minute inactivity timer
+    # Best-effort backup ping (GitHub throttles frequent cron schedules).
+    # For reliable 24/7 keep-alive on Render Free, use cron-job.org / UptimeRobot every 10 min.
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
@@ -12,10 +13,30 @@ jobs:
     steps:
       - name: Ping Hosted Application
         run: |
-          TARGET_URL="${{ secrets.APP_HOST_URL }}"
-          if [ -z "$TARGET_URL" ]; then
+          if [ -n "${{ secrets.APP_HOST_URL }}" ]; then
+            TARGET_URL="${{ secrets.APP_HOST_URL }}"
+            echo "Using APP_HOST_URL from repository secrets."
+          else
             TARGET_URL="https://airbnbanalyzer.onrender.com"
+            echo "Using default Render URL."
           fi
-          echo "Sending keep-alive ping to $TARGET_URL/api/health..."
-          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 15 --max-time 45 "$TARGET_URL/api/health" || true)
-          echo "Keep-alive response: HTTP $HTTP_CODE"
+          # Strip any trailing slash to avoid //api/health (HTTP 404)
+          TARGET_URL="${TARGET_URL%/}"
+
+          for i in 1 2 3 4; do
+            HTTP_CODE=$(curl -s -o /tmp/health.out -w "%{http_code}" --connect-timeout 15 --max-time 45 "$TARGET_URL/api/health" || echo "000")
+            echo "Attempt $i: HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" = "200" ]; then
+              cat /tmp/health.out
+              echo ""
+              exit 0
+            fi
+            head -c 300 /tmp/health.out || true
+            echo ""
+            if [ "$i" -lt 4 ]; then
+              sleep 15
+            fi
+          done
+
+          echo "Keep-alive failed after 4 attempts (last HTTP $HTTP_CODE)."
+          exit 1

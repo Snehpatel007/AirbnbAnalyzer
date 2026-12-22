@@ -133,6 +133,56 @@ def test_api_audit_auto_heal_endpoint():
     assert data["status"] in ("HEALTHY", "HEALED", "COMPLETED")
 
 
+def test_health_supports_get_and_head():
+    from src.web.app import app
+    from fastapi.testclient import TestClient
+
+    client = TestClient(app)
+    assert client.get("/api/health").status_code == 200
+    assert client.head("/api/health").status_code == 200
+
+
+def test_cleanup_stale_running_runs(monkeypatch):
+    from datetime import timedelta
+    import src.models.database as db_mod
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    TestingSession = sessionmaker(bind=engine)
+    seed = TestingSession()
+    seed.add(CollectionRun(
+        run_id="stale-run",
+        observation_date="2026-12-21",
+        snapshot_slot="4pm",
+        status="RUNNING",
+        provider="DIRECT_AIRBNB_WEB",
+        started_at=datetime.utcnow() - timedelta(hours=2),
+    ))
+    seed.add(CollectionRun(
+        run_id="fresh-run",
+        observation_date="2026-12-22",
+        snapshot_slot="8pm",
+        status="RUNNING",
+        provider="DIRECT_AIRBNB_WEB",
+        started_at=datetime.utcnow() - timedelta(minutes=2),
+    ))
+    seed.commit()
+    seed.close()
+
+    monkeypatch.setattr(db_mod, "SessionLocal", TestingSession)
+    cleaned = db_mod.cleanup_stale_running_runs(max_age_minutes=15)
+    assert cleaned == 1
+
+    check = TestingSession()
+    stale = check.query(CollectionRun).filter_by(run_id="stale-run").first()
+    fresh = check.query(CollectionRun).filter_by(run_id="fresh-run").first()
+    assert stale.status == "FAILED"
+    assert stale.completed_at is not None
+    assert "Aborted" in stale.errors
+    assert fresh.status == "RUNNING"
+    check.close()
+
+
 if __name__ == "__main__":
     import tempfile
     from pathlib import Path
